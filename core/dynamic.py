@@ -448,6 +448,7 @@ class MalwareSandboxAnalyzer:
         self.monitored_pids = set()
         self.is_running = False
         self.is_simulation = True
+        self.sandbox_error = None  # set when the VM sandbox is unusable and simulation is disabled
         self.guest_completed = False
 
         # Telemetry Data Storage
@@ -701,7 +702,7 @@ class MalwareSandboxAnalyzer:
                 )
         except Exception as e:
             self._log(
-                f"[-] Scapy sniffer failed to start: {e}. (Sniffing requires Administrator rights)"
+                f"[-] Scapy sniffer failed to start: {e}. (Sniffing requires Administrator rights on Windows, root or CAP_NET_RAW on Linux)"
             )
 
     # ==========================================
@@ -807,8 +808,22 @@ class MalwareSandboxAnalyzer:
         while self.is_running:
             pipe_fd = None
             try:
-                # Open pipe with read-only binary mode (unbuffered for real-time reads)
-                pipe_fd = open(pipe_path, "rb", buffering=0)
+                if os.name == "nt":
+                    # Windows: VMware exposes the guest COM port as a named pipe
+                    # Open pipe with read-only binary mode (unbuffered for real-time reads)
+                    pipe_fd = open(pipe_path, "rb", buffering=0)
+                else:
+                    # Linux: VMware exposes the guest COM port as a Unix domain socket
+                    # (VM configured as "server" end); a plain open() fails on sockets.
+                    import socket
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    try:
+                        sock.connect(pipe_path)
+                    except Exception:
+                        sock.close()
+                        raise
+                    pipe_fd = sock.makefile("rb", buffering=0)
+                    sock.close()  # real close is deferred until pipe_fd is closed
                 self._log("[+] Successfully connected to sandbox serial pipe.")
             except PermissionError:
                 # PermissionError indicates that VM workstation is closing/opening or pipe is locked.
@@ -1914,7 +1929,9 @@ class MalwareSandboxAnalyzer:
                 )
 
                 # 5b. Pre-flight: verify Python interpreter exists on guest
-                guest_python = "C:\\Python39\\python.exe"
+                guest_python = self.config.get("sandbox", {}).get(
+                    "guest_python", "C:\\Python39\\python.exe"
+                )
                 self._log(
                     f"[*] Verifying Python interpreter exists on guest at '{guest_python}'..."
                 )
@@ -2069,11 +2086,14 @@ class MalwareSandboxAnalyzer:
 
                 except subprocess.CalledProcessError as e:
                     self._log(f"[-] CRITICAL ERROR: vmrun failed to execute the agent. Exit Code: {e.returncode}")
+                    raise RuntimeError(
+                        f"vmrun failed to start the sandbox agent in the guest (exit code {e.returncode})"
+                    ) from e
 
                 self.is_simulation = False
             else:
                 self._log(
-                    "[-] VMware path or vmx config not found/invalid. Falling back to safe simulation mode (NO host execution)."
+                    "[-] VMware path or vmx config not found/invalid. (NO host execution.)"
                 )
                 self.is_simulation = True
         except subprocess.CalledProcessError as err:
@@ -2081,14 +2101,26 @@ class MalwareSandboxAnalyzer:
                 err.stderr.decode("utf-8", errors="ignore") if err.stderr else str(err)
             )
             self._log(
-                f"[-] Sandbox guest VM detonation failed: Command {err.cmd} returned non-zero exit status {err.returncode}. Stderr: {detailed_err}. Falling back to safe simulation mode (NO host execution)."
+                f"[-] Sandbox guest VM detonation failed: Command {err.cmd} returned non-zero exit status {err.returncode}. Stderr: {detailed_err}. (NO host execution.)"
             )
             self.is_simulation = True
         except Exception as e:
             self._log(
-                f"[-] Sandbox guest VM detonation failed: {e}. Falling back to safe simulation mode (NO host execution)."
+                f"[-] Sandbox guest VM detonation failed: {e}. (NO host execution.)"
             )
             self.is_simulation = True
+
+        if self.is_simulation and not self.config.get("sandbox", {}).get("allow_simulation", False):
+            # No real sandbox available: do NOT fabricate telemetry (it would be scored
+            # as if it were real behaviour). Report the dynamic phase as failed instead.
+            self.sandbox_error = (
+                "Sandbox VM unavailable or detonation failed; dynamic analysis NOT performed "
+                "(simulation is disabled; set sandbox.allow_simulation: true only for demo data). "
+                "See the log above for the cause."
+            )
+            self._log(f"[-] {self.sandbox_error}")
+            self.is_running = False
+            return
 
         if self.is_simulation:
             self.target_pid = 4092  # Set mock PID for telemetry/tracking logic
@@ -2121,34 +2153,30 @@ class MalwareSandboxAnalyzer:
             # for ProcMon export / CSV parsing overhead inside the guest before
             # the COMPLETE signal arrives. Falls back gracefully if the signal never
             # comes (e.g., agent crash or pipe disconnection).
-            self._log("[*] Waiting indefinitely for the guest COMPLETE signal before starting teardown...")
+            grace = int(self.config.get("sandbox", {}).get("completion_grace_seconds", 300))
+            deadline = time.time() + int(self.duration_seconds) + grace
+            self._log(
+                f"[*] Waiting for the guest COMPLETE signal (max {int(self.duration_seconds) + grace}s) before starting teardown..."
+            )
             while True:
                 if self.cancelled:
                     break
                 if getattr(self, "guest_completed", False):
                     self._log("[+] Guest agent reported analysis complete. Proceeding to teardown...")
                     break
+                if time.time() > deadline:
+                    self._log(
+                        "[-] Guest COMPLETE signal not received before the safety deadline "
+                        "(agent crash or serial pipe not connected?). Proceeding to teardown..."
+                    )
+                    break
                 time.sleep(1)
 
         if self.is_simulation:
             self.simulate_kernel_events()
         else:
-            # Just enrich with unsigned DLL mock data to preserve visualization completeness
-            if not self.loaded_dlls:
-                self.loaded_dlls.append(
-                    {
-                        "timestamp": datetime.utcnow().isoformat() + "Z",
-                        "loading_process_pid": self.target_pid or 4092,
-                        "dll_name": "vault_payload.dll",
-                        "dll_path": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\vault_payload.dll",
-                        "signature_status": "UNSIGNED",
-                        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-                        "risk_indicators": [
-                            "Loaded from temp directory",
-                            "Unsigned binary execution",
-                        ],
-                    }
-                )
+            # Real run: keep only DLL loads actually reported by the guest agent
+            # (the original code injected a fake "vault_payload.dll" here).
 
             # Copy and parse guest agent log for analysis
             try:
@@ -2791,6 +2819,10 @@ class DynamicController:
             phase2_duration=phase2_duration,
         )
         analyzer.execute_analysis()
+
+        if analyzer.sandbox_error:
+            self.is_analyzing = False
+            return {"error": analyzer.sandbox_error}
 
         report_json_str = analyzer.generate_unified_report()
         report_dict = json.loads(report_json_str)

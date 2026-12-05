@@ -73,20 +73,40 @@ sandbox:
   timeout_seconds: 300
 
   # Paths on the Host (VM A) to interact with the VMware engine and Sandbox
-  vmrun_path: "C:\\Program Files\\VMware\\VMware Workstation\\vmrun.exe"
-  vmx_path: "C:\\Users\\Acer\\Documents\\Virtual Machines\\Windows10_Sandbox\\Windows10_Sandbox.vmx"
+  # Linux host (Ubuntu) values. Windows originals:
+  #   vmrun_path: "C:\\Program Files\\VMware\\VMware Workstation\\vmrun.exe"
+  #   vmx_path:   "C:\\Users\\<user>\\Documents\\Virtual Machines\\Windows10_Sandbox\\Windows10_Sandbox.vmx"
+  # If either path does not exist, dynamic analysis falls back to SIMULATION
+  # (fake telemetry, no real execution anywhere).
+  vmrun_path: "/usr/bin/vmrun"
+  vmx_path: "/home/riccardo/vmware/Windows10_Sandbox/Windows10_Sandbox.vmx"
 
   # Sandbox Restoration & Authentication State
   snapshot_name: "Clean_State"
   guest_user: "Administrator"
   guest_pass: "Password123"
 
+  # Python interpreter inside the Guest VM (runs the sandbox agent)
+  guest_python: "C:\\Python39\\python.exe"
+
+  # If the VM sandbox is unavailable or detonation fails, MARS can generate FAKE
+  # demo telemetry. Keep this false for real work: fake data is scored as if real.
+  allow_simulation: false
+
+  # Extra seconds (beyond the analysis window) to wait for the guest agent's
+  # COMPLETE signal before tearing down anyway.
+  completion_grace_seconds: 300
+
   # FakeNet Simulation Tool Path inside the Guest VM
   fakenet_path: "C:\\Tools\\Fakenet\\FakeNet.exe"
 
   # Out-of-Band Telemetry & Network Interception Configurations
   # serial_pipe matches the named pipe configured in VM B's hardware settings
-  serial_pipe: "\\\\.\\pipe\\sandbox_serial"
+  # Linux: VMware "named pipe" serial port = Unix socket path (VM is the server end).
+  # Windows original: "\\\\.\\pipe\\sandbox_serial"
+  serial_pipe: "/tmp/sandbox_serial"
   
   # The host-only virtual network adapter connected to the sandbox for Scapy sniffing
-  network_interface: "VMware Virtual Ethernet Adapter for VMnet1"
+  # Linux: "vmnet1" (Windows: "VMware Virtual Ethernet Adapter for VMnet1").
+  # Sniffing requires root or CAP_NET_RAW on the Python interpreter.
+  network_interface: "vmnet1"
